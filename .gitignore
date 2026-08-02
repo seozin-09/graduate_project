@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Django
+backend/.env
+backend/db.sqlite3
+backend/media/
+backend/staticfiles/
+
+# Environment secrets and deployment metadata
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+.vercel/
+
+# Virtual environments
+backend/.venv/
+.venv/
+.tmp/
+
+# Node
+frontend/node_modules/
+frontend/dist/
+frontend/*.log
+backend/*.log
+npm-debug.log*
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

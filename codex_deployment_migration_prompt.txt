@@ -1,0 +1,596 @@
+현재 폴더의 기존 프로젝트를 분석한 뒤, 기능과 디자인을 유지하면서 배포 구조를 아래 조합으로 전환해줘.
+
+- React/Vite 프론트엔드: Vercel Hobby의 별도 프로젝트
+- Django REST API: Vercel Python Functions의 별도 프로젝트
+- PostgreSQL: Neon Free의 pooled connection string
+- PPT/PPTX/PDF 원본 저장: Backblaze B2의 private bucket
+- 시연 영상: 파일 업로드 없이 video_link URL만 저장
+- GCP Cloud Run, GCS, Render, Supabase는 사용하지 않는다.
+
+이 작업은 새 프로젝트를 만드는 작업이 아니다. 현재 코드와 데이터 구조를 먼저 전부 확인하고, 기존 사용자 페이지, 전용 React 관리자 페이지, JWT 로그인, 연도 CRUD, 작품 CRUD, 공개/비공개, 검색, 원본 발표 자료 열기, 소개 사이트 링크, 영상 링크 기능을 보존하면서 필요한 부분만 안전하게 수정해라.
+
+단순 계획만 출력하지 말고 실제 파일을 수정하고 migration, 테스트, 빌드까지 실행해라. 기존 코드와 충돌하는 부분은 현재 구현을 기준으로 해결하고, 미완성 TODO나 임시 mock 데이터는 남기지 마라.
+
+==================================================
+1. 현재 프로젝트에서 먼저 확인할 사항
+==================================================
+
+현재 프로젝트 구조는 대략 다음과 같지만 실제 파일을 직접 읽어 정확히 확인해라.
+
+- backend/
+  - Django + DRF
+  - archive/models.py
+  - archive/serializers.py
+  - archive/views.py
+  - archive/urls.py
+  - config/settings.py
+  - requirements.txt
+  - Dockerfile, cloudrun.yaml
+- frontend/
+  - Vite + React
+  - 일반 사용자 페이지
+  - React 전용 관리자 페이지
+  - src/pages/AdminDashboard.jsx
+  - src/pages/PublicArchive.jsx
+  - src/api/client.js
+  - vercel.json
+
+현재 구현에서 다음 부분을 특히 확인해라.
+
+- GraduationProject.presentation_file은 FileField이다.
+- video_file과 video_link가 함께 존재할 수 있다.
+- 관리자 작품 저장은 multipart/form-data로 Django에 파일을 직접 전송한다.
+- STORAGE_BACKEND가 local, gcs, s3를 지원한다.
+- DATABASE_URL이 있으면 PostgreSQL, 없으면 SQLite를 사용한다.
+- 프론트엔드는 VITE_API_BASE_URL을 사용한다.
+
+현재 SQLite 데이터와 media 폴더에 기존 자료가 있는지 검사하고, 기존 데이터를 무조건 삭제하지 마라.
+
+==================================================
+2. 최종 배포 구조
+==================================================
+
+두 개의 Vercel 프로젝트로 배포할 수 있게 구성해라.
+
+프로젝트 A: frontend
+- Root Directory: frontend
+- Framework: Vite
+- Build Command: npm run build
+- Output Directory: dist
+- React Router의 직접 접근 및 새로고침이 404가 되지 않게 SPA rewrite를 유지한다.
+
+프로젝트 B: backend
+- Root Directory: backend
+- Django/DRF를 Vercel Python Functions의 WSGI 앱으로 실행한다.
+- manage.py와 config/wsgi.py를 현재 Vercel Django 방식에 맞게 구성한다.
+- 상시 실행 서버, Docker 컨테이너, Cloud Run 전용 실행을 요구하지 않게 한다.
+- Dockerfile과 cloudrun.yaml이 더 이상 필요 없다면 삭제하거나 legacy 문서로 분리하고 README에서 혼동되지 않게 한다.
+- gunicorn을 Vercel 실행에 필수라고 가정하지 마라. 로컬 개발에 불필요하면 정리한다.
+
+백엔드가 배포된 주소의 예:
+https://example-backend.vercel.app
+
+프론트 환경 변수:
+VITE_API_BASE_URL=https://example-backend.vercel.app/api
+
+==================================================
+3. 발표 자료는 Django를 통과하지 않는 직접 업로드로 변경
+==================================================
+
+운영 환경에서는 PPT, PPTX, PDF 파일 본문을 React -> Django -> B2 순서로 전송하지 마라.
+
+반드시 다음 흐름을 구현해라.
+
+1. 관리자가 React 관리자 페이지에서 파일을 선택한다.
+2. React가 인증된 Django API에 presigned upload 요청을 보낸다.
+3. Django가 관리자 권한, 확장자, MIME type, 파일 크기, 앱 저장 한도를 검사한다.
+4. Django가 UUID 기반 B2 object key와 짧은 유효기간의 presigned PUT URL을 반환한다.
+5. React가 파일을 Backblaze B2로 직접 업로드한다.
+6. React가 업로드 완료 API를 호출한다.
+7. Django가 B2 head_object로 실제 객체의 존재, 크기, Content-Type, 허용된 key prefix를 검증한다.
+8. 검증 완료된 업로드만 작품에 연결한다.
+9. DB에는 파일 본문이 아니라 object key와 메타데이터만 저장한다.
+
+B2 업로드 요청에는 Django JWT Authorization 헤더를 보내지 마라. API 호출용 Axios 인스턴스와 presigned URL 업로드 요청을 분리해라.
+
+업로드 진행률을 관리자 화면에 표시하고, 업로드 중 저장 버튼 중복 클릭을 막아라. presigned URL 만료, CORS 실패, 네트워크 오류, 파일 크기 불일치에 대한 사용자 친화적인 오류를 표시해라.
+
+==================================================
+4. 안전한 DirectUpload 티켓 구조
+==================================================
+
+클라이언트가 임의의 B2 key를 작품에 연결하지 못하도록 안전한 업로드 티켓 구조를 구현해라.
+
+예시 모델 이름은 PresentationUpload 또는 DirectUpload로 해도 된다.
+
+필수 정보:
+- id: UUID
+- created_by: 관리자 사용자 FK
+- object_key: unique
+- original_name
+- content_type
+- expected_size
+- actual_size
+- status: pending, uploaded, attached, failed
+- created_at
+- expires_at
+- attached_at
+
+필수 동작:
+
+- presign API가 pending 티켓을 생성한다.
+- complete API는 현재 로그인한 티켓 소유자만 완료할 수 있다.
+- complete API에서 B2 HEAD 검증에 성공해야 uploaded 상태가 된다.
+- 작품 생성/수정 API는 uploaded 상태인 ticket id만 받을 수 있다.
+- ticket을 작품에 연결하면 attached 상태가 된다.
+- 한 티켓은 한 작품에 한 번만 연결할 수 있다.
+- 다른 사용자의 ticket, 만료 ticket, 이미 연결된 ticket은 거부한다.
+- DB transaction과 transaction.on_commit을 사용해 DB 저장 실패와 파일 삭제 순서를 안전하게 처리한다.
+- 작품 수정으로 파일을 교체하면 새 파일 연결이 성공한 뒤 기존 B2 객체를 삭제한다.
+- 작품 삭제 시 연결된 B2 객체도 삭제한다.
+- 미완료 또는 미연결 orphan 업로드를 삭제하는 idempotent management command를 만든다.
+  예: python manage.py cleanup_orphan_uploads
+- dry-run 옵션을 제공한다.
+
+권장 API 경로:
+
+POST /api/management/uploads/presentation/presign/
+POST /api/management/uploads/presentation/complete/
+DELETE /api/management/uploads/presentation/{ticket_id}/
+
+기존 라우터 구조와 더 잘 맞는 경로가 있으면 일관되게 조정해도 된다.
+
+==================================================
+5. 기존 FileField와 데이터 마이그레이션
+==================================================
+
+기존 presentation_file 데이터는 무조건 파괴하지 마라.
+
+가능하면 GraduationProject.presentation_file FileField는 object key를 저장하는 용도로 유지해 기존 스키마와 호환성을 보존해라. 운영 환경에서는 B2 S3 storage backend를 사용하고, 직접 업로드가 끝난 object key를 FileField.name에 연결하는 방식으로 구현할 수 있다.
+
+다음 메타데이터 필드를 필요에 따라 추가해라.
+
+- presentation_original_name
+- presentation_content_type
+- presentation_size
+
+기존 로컬 media 파일을 B2로 옮길 수 있는 idempotent management command를 추가해라.
+
+예:
+python manage.py migrate_presentations_to_b2 --dry-run
+python manage.py migrate_presentations_to_b2
+
+요구사항:
+- 이미 B2로 이전된 파일은 다시 업로드하지 않는다.
+- 실패한 항목을 명확하게 출력한다.
+- DB 변경과 객체 업로드 순서를 안전하게 처리한다.
+- 현재 샘플 또는 실제 데이터가 있으면 삭제하지 않고 이전 가능한 상태로 만든다.
+
+로컬 개발에서는 B2 계정이 없어도 실행 가능해야 한다.
+
+- STORAGE_BACKEND=local 또는 DIRECT_UPLOADS=False일 때는 기존 multipart 로컬 업로드 방식을 개발용 fallback으로 유지해도 된다.
+- 운영 STORAGE_BACKEND=b2 또는 DIRECT_UPLOADS=True에서는 반드시 B2 direct upload를 사용한다.
+- 프론트엔드는 백엔드 설정 API 또는 환경 변수로 업로드 모드를 판단하게 하되, 운영에서 실수로 Django multipart 업로드를 사용하지 않게 fail closed 처리한다.
+
+==================================================
+6. 발표 자료 열람 방식
+==================================================
+
+B2 버킷은 private으로 전제한다.
+
+공개 작품 목록 API에 장기 유효 파일 URL을 저장하거나 그대로 노출하지 마라.
+
+다음처럼 구현해라.
+
+공개 사용자:
+GET /api/public/projects/{id}/presentation/
+
+- 작품 is_published=true
+- 해당 연도 is_published=true
+- 발표 자료가 존재함
+
+위 조건을 모두 만족할 때만 짧은 유효기간의 presigned GET URL을 생성하고 302 redirect하거나 JSON으로 반환한다.
+
+관리자:
+GET /api/management/projects/{id}/presentation/
+
+- staff 또는 superuser만 접근
+- 비공개 작품도 확인 가능
+
+PDF:
+- 올바른 application/pdf Content-Type
+- 가능하면 새 탭에서 inline 열람
+
+PPT/PPTX:
+- 원본 파일 그대로 열거나 다운로드
+- 원본 파일명 보존
+
+프론트엔드의 발표 자료 버튼은 새 공개/관리 API를 사용하게 수정한다.
+등록된 파일이 없으면 버튼을 렌더링하지 않는다.
+
+==================================================
+7. 영상 파일 업로드 제거
+==================================================
+
+영상은 링크만 사용한다.
+
+- 관리자 화면에서 video_file 업로드 입력을 제거한다.
+- 일반 사용자 화면의 업로드 영상 재생 로직을 제거한다.
+- video_link만 유지한다.
+- YouTube 링크는 기존 모달 또는 embed 기능이 있다면 유지한다.
+- YouTube 이외의 URL은 새 탭에서 연다.
+- target="_blank"와 rel="noopener noreferrer"를 적용한다.
+
+백엔드:
+- video_file을 API serializer와 parser에서 제거한다.
+- remove_video_file 처리와 영상 파일 크기/확장자 검증을 제거한다.
+- MAX_VIDEO_UPLOAD_MB 환경 변수를 제거한다.
+- videos/ 저장 경로와 삭제 signal을 제거한다.
+
+DB field 제거 전 현재 SQLite DB에서 video_file 값이 실제로 존재하는지 확인해라.
+- 값이 없다면 migration으로 안전하게 제거한다.
+- 값이 있다면 어떤 레코드에 값이 있는지 보고서를 출력하거나 백업할 management command를 먼저 만들고, 데이터를 조용히 삭제하지 마라.
+
+==================================================
+8. Backblaze B2 설정
+==================================================
+
+boto3와 S3-compatible API를 사용한다.
+
+운영 환경 변수 예시:
+
+STORAGE_BACKEND=b2
+DIRECT_UPLOADS=True
+B2_KEY_ID=
+B2_APPLICATION_KEY=
+B2_BUCKET_NAME=
+B2_ENDPOINT_URL=https://s3.<region>.backblazeb2.com
+B2_REGION_NAME=
+B2_UPLOAD_URL_EXPIRES_SECONDS=600
+B2_DOWNLOAD_URL_EXPIRES_SECONDS=300
+MAX_PRESENTATION_UPLOAD_MB=50
+APP_STORAGE_LIMIT_MB=9000
+
+환경 변수 이름을 기존 AWS_* 방식으로 유지하는 편이 코드상 더 단순하다면 가능하지만, README에서 Backblaze 값과 정확히 대응시켜라.
+
+필수 설정:
+- signature_version=s3v4
+- private bucket
+- query-string signed URL 사용
+- public ACL 사용 금지
+- UUID object key
+- object key 예: presentations/{year}/{uuid}.{ext}
+- 올바른 Content-Type과 Content-Disposition 메타데이터 저장
+- application key는 해당 bucket에 필요한 최소 권한만 부여
+- secret은 프론트엔드에 절대 노출하지 않는다.
+
+앱 자체의 안전 한도도 구현해라.
+
+- APP_STORAGE_LIMIT_MB 기준으로 DB에 기록된 현재 발표 자료 총합과 신규 파일 크기를 비교한다.
+- 안전 한도를 초과하면 presign URL을 발급하지 않는다.
+- 관리자 대시보드에 현재 기록된 발표 자료 총용량을 표시한다.
+- B2 외부에서 직접 추가된 파일까지 완벽히 계산할 수 없다는 점은 README에 명시한다.
+
+Backblaze 콘솔에서 설정할 CORS 요구사항과 Caps & Alerts 설정 절차를 README에 작성한다.
+
+CORS는 최소한 다음을 지원해야 한다.
+- 허용 origin: 실제 Vercel 프론트 주소와 http://localhost:5173
+- PUT, GET, HEAD
+- Content-Type, Content-Disposition 및 presigned 요청에 필요한 헤더
+- ETag 노출
+
+정확한 B2 CORS 규칙 형식은 현재 Backblaze S3-compatible 문서와 일치하게 작성하고, 임의의 AWS 예시를 검증 없이 복사하지 마라.
+
+==================================================
+9. Neon PostgreSQL과 서버리스 연결
+==================================================
+
+Neon의 pooled connection string을 DATABASE_URL로 사용한다.
+
+서버리스 환경에서 장시간 DB 연결을 유지하지 않게 설정한다.
+
+- DB_CONN_MAX_AGE 기본값은 운영에서 0
+- 로컬에서는 필요하면 별도 값 허용
+- sslmode=require 대응
+- connection health check 설정을 서버리스 환경에 맞게 검토
+- 각 요청 후 불필요한 연결이 남지 않게 한다.
+
+config/settings.py에서 환경별 설정을 명확히 분리해라.
+
+예시 환경 변수:
+
+DEBUG=False
+SECRET_KEY=<강한 임의 값>
+DATABASE_URL=<Neon pooled connection string>
+DB_CONN_MAX_AGE=0
+ALLOWED_HOSTS=<backend-domain>.vercel.app
+CORS_ALLOWED_ORIGINS=https://<frontend-domain>.vercel.app
+CSRF_TRUSTED_ORIGINS=https://<frontend-domain>.vercel.app
+ENABLE_DJANGO_ADMIN=False
+
+운영 보안 설정도 적용해라.
+
+- SECURE_PROXY_SSL_HEADER
+- SESSION_COOKIE_SECURE
+- CSRF_COOKIE_SECURE
+- SECURE_SSL_REDIRECT는 Vercel 환경을 고려해 무한 redirect가 생기지 않도록 검증
+- DEBUG=False에서 상세 오류와 secret이 노출되지 않게 한다.
+
+SQLite는 로컬 개발에서만 사용한다.
+Vercel 파일 시스템에 SQLite나 media 파일을 영구 저장하지 마라.
+
+==================================================
+10. Vercel 백엔드 배포 준비
+==================================================
+
+Vercel의 현재 Django/DRF Python Runtime 방식에 맞춰 구성한다.
+
+- backend를 별도 Vercel 프로젝트의 Root Directory로 배포 가능
+- manage.py, config/wsgi.py 자동 탐지를 우선 사용
+- 불필요하거나 구식인 builds/routes 설정을 억지로 추가하지 않는다.
+- 설정 파일이 필요하면 현재 공식 방식과 호환되게 작성한다.
+- static file 처리가 필요하면 collectstatic과 WhiteNoise 설정을 검증한다.
+- 운영에서는 Django 관리자 페이지가 필요하지 않으므로 ENABLE_DJANGO_ADMIN=False를 지원한다.
+- API health endpoint를 추가한다.
+  예: GET /api/health/
+- health endpoint는 DB에 무거운 쿼리를 하지 않고 앱 상태를 확인할 수 있어야 한다.
+- 필요하면 별도 DB health endpoint를 관리자용으로 둔다.
+
+마이그레이션은 서버 함수 요청 때 실행하지 마라.
+README에 Windows PowerShell 기준으로 Neon DB에 대해 한 번 실행하는 방법을 작성한다.
+
+예:
+
+cd backend
+.venv\Scripts\activate
+$env:DATABASE_URL="<Neon pooled connection string>"
+$env:SECRET_KEY="<secret>"
+python manage.py migrate
+python manage.py createsuperuser
+
+preview deployment가 production DB를 임의로 변경하지 않게 주의사항을 작성한다.
+
+==================================================
+11. 프론트엔드 수정
+==================================================
+
+현재 디자인과 화면 구성은 유지한다.
+
+관리자 작품 폼:
+- 발표 자료 선택
+- 파일명, 크기 표시
+- PDF/PPT/PPTX만 허용
+- 업로드 진행률
+- 업로드 취소 가능하면 구현
+- 업로드 완료 후 작품 저장
+- 업로드 실패 시 작품이 잘못 저장되지 않게 한다.
+- 수정 중 파일을 바꾸지 않으면 기존 파일 유지
+- 기존 파일 제거 체크 또는 버튼
+- 새 파일 업로드 성공 후에만 기존 파일 교체
+- 저장 버튼 중복 제출 방지
+
+일반 사용자 페이지:
+- 발표 자료 버튼은 새 presentation endpoint 사용
+- API가 서버리스 cold start 또는 Neon wake-up 중일 때 흰 화면 대신 로딩 상태 표시
+- 첫 API 실패 시 무한 재시도하지 말고 짧은 지수 백오프로 제한된 횟수만 재시도
+- 최종 실패 시 다시 시도 버튼 표시
+
+API 클라이언트:
+- Django API 요청용 axios 인스턴스는 JWT interceptor 유지
+- B2 presigned URL 업로드는 별도 axios 또는 fetch 사용
+- B2 URL에 Authorization 헤더를 절대 붙이지 않는다.
+- VITE_API_BASE_URL을 계속 사용한다.
+
+==================================================
+12. API 및 serializer 변경
+==================================================
+
+기존 공개 API와 관리자 CRUD의 응답 구조를 가능한 한 유지해 프론트 변경 범위를 줄여라.
+
+다음은 제거한다.
+- presentation_file을 운영에서 multipart로 직접 받는 방식
+- video_file
+- video_url 파일 필드
+- remove_video_file
+
+다음은 추가 또는 조정한다.
+- has_presentation
+- presentation_original_name
+- presentation_content_type
+- presentation_size
+- presentation_upload_id 또는 ticket id write-only 필드
+- remove_presentation_file
+- 공개/관리 presentation access endpoint
+
+운영 direct upload 모드에서 클라이언트가 presentation_file 바이너리를 관리자 CRUD API로 보내면 명확한 400 오류를 반환하게 한다.
+
+공개 API는 B2 object key, bucket name, 내부 ticket 정보를 노출하지 않는다.
+
+==================================================
+13. 파일 검증과 보안
+==================================================
+
+허용 확장자:
+- pdf
+- ppt
+- pptx
+
+허용 MIME type을 명시적으로 검사하되, 브라우저가 빈 MIME type을 제공하는 합법적 상황은 확장자와 함께 안전하게 처리한다.
+
+클라이언트 검증만 믿지 말고 다음 세 단계에서 검증한다.
+
+1. presign 요청 전 서버 검증
+2. B2 업로드 완료 후 head_object 검증
+3. 작품 연결 시 ticket 상태와 소유권 검증
+
+파일명은 경로에 직접 사용하지 않고 UUID key를 사용한다.
+원본 파일명은 표시용 metadata로만 저장한다.
+경로 순회 문자열, 이중 확장자, 허용되지 않은 Content-Type을 차단한다.
+
+presigned URL의 유효기간은 짧게 유지한다.
+CORS origin은 *를 사용하지 않는다.
+
+==================================================
+14. 테스트
+==================================================
+
+현재 테스트를 깨뜨리지 말고 필요한 테스트를 추가한다.
+
+백엔드 최소 테스트:
+- 비관리자는 presign API 접근 불가
+- 허용되지 않은 확장자 거부
+- 크기 초과 거부
+- APP_STORAGE_LIMIT 초과 거부
+- ticket 소유자가 아닌 사용자는 complete/attach 불가
+- 만료 ticket 거부
+- B2 HEAD 크기 불일치 거부
+- 완료되지 않은 ticket은 작품에 연결 불가
+- 한 ticket 중복 연결 불가
+- 파일 교체 후 기존 객체 삭제 호출
+- 작품 삭제 후 객체 삭제 호출
+- 비공개 작품의 public presentation endpoint 접근 불가
+- 비공개 연도에 속한 공개 작품도 접근 불가
+- 공개 작품은 signed URL redirect 또는 반환 성공
+- video_file API가 더 이상 허용되지 않음
+- 기존 연도/작품/JWT 테스트 통과
+
+B2 호출은 moto가 현재 B2 endpoint 동작과 맞지 않으면 unittest.mock 또는 botocore Stubber로 외부 호출 없이 테스트한다.
+
+프론트엔드 최소 테스트:
+- 관리자 direct upload 순서: presign -> B2 PUT -> complete -> project save
+- B2 PUT에 Authorization 헤더가 없음
+- 업로드 진행률 표시
+- 업로드 실패 시 project save가 실행되지 않음
+- 자료 없는 작품은 발표 자료 버튼 숨김
+- 공개 presentation 버튼이 올바른 API endpoint를 엶
+- 영상 파일 입력이 없음
+- video_link 동작 유지
+
+실행:
+
+backend:
+python manage.py makemigrations --check
+python manage.py migrate
+python manage.py check --deploy
+python manage.py test
+
+frontend:
+npm test
+npm run build
+
+Vercel CLI가 설치되어 있고 인증/프로젝트 연결 없이 검증 가능한 경우에만 로컬 Vercel build를 실행한다. 실행하지 못했다면 실행했다고 거짓말하지 말고 이유를 최종 보고에 적는다.
+
+==================================================
+15. 환경 변수 예시 파일
+==================================================
+
+backend/.env.example을 실제 최종 코드와 일치하게 갱신한다.
+
+최소 항목:
+
+DEBUG=True
+SECRET_KEY=
+DATABASE_URL=
+DB_CONN_MAX_AGE=0
+ALLOWED_HOSTS=localhost,127.0.0.1
+CORS_ALLOWED_ORIGINS=http://localhost:5173
+CSRF_TRUSTED_ORIGINS=http://localhost:5173
+ENABLE_DJANGO_ADMIN=True
+STORAGE_BACKEND=local
+DIRECT_UPLOADS=False
+MAX_PRESENTATION_UPLOAD_MB=50
+APP_STORAGE_LIMIT_MB=9000
+B2_KEY_ID=
+B2_APPLICATION_KEY=
+B2_BUCKET_NAME=
+B2_ENDPOINT_URL=
+B2_REGION_NAME=
+B2_UPLOAD_URL_EXPIRES_SECONDS=600
+B2_DOWNLOAD_URL_EXPIRES_SECONDS=300
+
+frontend/.env.example:
+
+VITE_API_BASE_URL=http://127.0.0.1:8000/api
+
+실제 secret, DB URL, B2 key는 저장소에 포함하지 않는다.
+
+==================================================
+16. README 배포 안내
+==================================================
+
+README를 이 프로젝트에 맞게 전면 갱신한다.
+
+반드시 다음 순서로 아주 구체적으로 설명한다.
+
+1. 로컬 실행
+2. 기존 SQLite migration 확인
+3. Neon Free 프로젝트 생성
+4. Neon pooled connection string 복사
+5. 로컬에서 Neon에 migrate 및 createsuperuser 실행
+6. Backblaze B2 private bucket 생성
+7. bucket 제한 application key 생성
+8. B2 CORS 설정
+9. B2 Caps & Alerts 설정
+10. 기존 로컬 발표 자료를 B2로 이전
+11. Vercel backend 프로젝트 생성, Root Directory=backend
+12. backend 환경 변수 등록
+13. Vercel frontend 프로젝트 생성, Root Directory=frontend
+14. VITE_API_BASE_URL 등록
+15. CORS/CSRF/ALLOWED_HOSTS를 실제 주소로 교체
+16. 배포 후 health, login, CRUD, direct upload, 공개 열람 검증
+17. 커스텀 도메인을 붙일 때 바꿔야 할 환경 변수
+
+무지출 운영 주의사항도 분명히 작성한다.
+
+- Vercel은 Hobby 플랜을 유지하고 유료 플랜이나 유료 add-on을 활성화하지 않는다.
+- Neon은 Free 플랜을 유지하고 pooled URL을 사용한다.
+- Backblaze는 외부 콘솔에서 Caps & Alerts를 반드시 설정한다.
+- 앱의 APP_STORAGE_LIMIT_MB도 무료 저장 한도보다 여유 있게 낮게 설정한다.
+- 무료 정책과 한도는 바뀔 수 있으므로 배포 시 각 공식 대시보드에서 다시 확인한다.
+- 어떤 서비스도 무제한 무료라고 표현하지 않는다.
+
+==================================================
+17. 완료 조건
+==================================================
+
+아래 조건을 모두 만족해야 완료다.
+
+- 기존 일반 사용자 페이지와 React 관리자 페이지 기능 유지
+- Vercel frontend 배포 준비 완료
+- Vercel Django backend 배포 준비 완료
+- Neon PostgreSQL 서버리스 연결 설정 완료
+- B2 private bucket direct upload 구현 완료
+- 운영에서 50MB 발표 자료가 Django 요청 본문을 통과하지 않음
+- PPT/PPTX/PDF 원본 그대로 저장 및 열람
+- PDF 변환 기능 없음
+- 영상 파일 업로드 없음
+- 영상 링크 기능 유지
+- 공개/비공개 권한이 발표 자료 접근에도 적용
+- 파일 교체/삭제 시 B2 객체 정리
+- orphan upload 정리 명령 제공
+- 기존 로컬 파일 이전 명령 제공
+- SQLite는 로컬에서 정상 동작
+- API 오류 시 흰 화면이 발생하지 않음
+- backend tests 통과
+- frontend tests와 build 통과
+- README와 env example이 실제 코드와 일치
+- secret이 Git에 포함되지 않음
+- Cloud Run/GCP 전용 설정이 운영 안내에서 제거됨
+
+작업 완료 후 마지막 출력에 다음을 정리해라.
+
+1. 분석한 기존 구조와 문제점
+2. 변경한 파일 목록
+3. 생성한 migration 목록
+4. 최종 아키텍처
+5. 로컬 실행 방법
+6. 기존 파일 B2 이전 방법
+7. Neon 설정 방법
+8. Backblaze 설정 방법
+9. Vercel backend/frontend 배포 방법
+10. 필요한 환경 변수 전체
+11. 실행한 테스트와 실제 결과
+12. 실행하지 못한 검증과 이유
+13. 남은 제한 사항과 무료 한도 초과 시 동작
+
+중간에 질문이 꼭 필요하지 않다면 멈추지 말고 합리적인 기본값으로 구현해라. 외부 서비스의 실제 키와 URL이 없어서 통합 호출을 실행할 수 없는 부분은 mock 테스트로 검증하고, 사용자가 배포 단계에서 입력할 정확한 값을 README에 남겨라.
